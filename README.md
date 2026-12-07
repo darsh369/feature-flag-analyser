@@ -1,4 +1,4 @@
-# Feature Flag Impact Analyser
+# Feature Flag Analyser
 
 An agentic AI pipeline that analyses feature flag documentation and produces a structured impact report *before* a flag is enabled or disabled: affected system areas, ON/OFF behaviour, risks, and a rollout/rollback plan.
 
