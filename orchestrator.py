@@ -1,65 +1,82 @@
 """
 orchestrator.py
 
-Runs the 5-step pipeline in sequence.
-Each step's output feeds into the next — this is what makes it "agentic".
-
-The LLM is created here (not globally) so the API key is read fresh
-per-request and the model/provider can be configured via environment variables.
+Builds the LLM from environment variables and runs the pipeline. It knows nothing about HTTP:
+errors are raised as ConfigError / StepError and main.py turns them into responses.
 """
 
+import asyncio
+import logging
 import os
-from langchain_openai import ChatOpenAI
-from fastapi import HTTPException
+import time
+from typing import Any
 
-from schemas import ImpactReport
 from pipeline import (
+    analyze_risks,
     extract_context,
     map_impact,
+    plan_rollout,
     simulate_scenarios,
-    analyze_risks,
-    generate_report,
 )
+from schemas import ImpactReport, highest_severity
+
+log = logging.getLogger("analyser")
+
+DEFAULT_MODEL = "gpt-4o"
 
 
-async def analyze_feature_impact(docs_text: str) -> ImpactReport:
-    """
-    Runs the full agentic pipeline and returns a structured ImpactReport.
+class ConfigError(Exception):
+    """The server is missing configuration (e.g. OPENAI_API_KEY)."""
 
-    Steps:
-      1. extract_context    — parse the raw document into structured facts
-      2. map_impact         — identify all affected system areas
-      3. simulate_scenarios — reason FLAG ON vs FLAG OFF
-      4. analyze_risks      — identify what could go wrong
-      5. generate_report    — produce rollout plan and final report
-    """
 
-    # LLM is created here, not at module level.
-    # This means the API key is read at call time (not startup),
-    # and you can easily swap model or temperature per environment.
-    llm = ChatOpenAI(
-        model=os.getenv("OPENAI_MODEL", "gpt-4o"),
+def model_name() -> str:
+    return os.getenv("OPENAI_MODEL", DEFAULT_MODEL)
+
+
+def build_llm() -> Any:
+    """Creates the chat model. Imported lazily so tests and tooling don't need langchain-openai."""
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise ConfigError("OPENAI_API_KEY is not set")
+
+    from langchain_openai import ChatOpenAI
+
+    return ChatOpenAI(
+        model=model_name(),
         temperature=0,
-        api_key=os.getenv("OPENAI_API_KEY"),
+        api_key=api_key,
+        timeout=float(os.getenv("LLM_TIMEOUT_SECONDS", "60")),
+        max_retries=int(os.getenv("LLM_MAX_RETRIES", "2")),
     )
 
-    try:
-        # Step 1 — understand what the flag does
-        context = await extract_context(docs_text, llm)
 
-        # Step 2 — find all affected areas (structured list, not a raw string)
-        affected_areas = await map_impact(context, llm)
+async def analyze_feature_impact(document: str, llm: Any, model: str = DEFAULT_MODEL) -> ImpactReport:
+    started = time.perf_counter()
 
-        # Step 3 — simulate FLAG ON and FLAG OFF behaviour
-        scenarios = await simulate_scenarios(context, llm)
+    context = await extract_context(document, llm)
+    log.info("extract_context done: flag=%s", context.feature_name)
 
-        # Step 4 — identify risks (structured list, not a raw string)
-        risks = await analyze_risks(context, scenarios, llm)
+    # Steps 2 and 3 depend only on step 1, so they run at the same time.
+    areas, scenarios = await asyncio.gather(map_impact(context, llm), simulate_scenarios(context, llm))
+    log.info("map_impact + simulate_scenarios done: %d areas", len(areas.areas))
 
-        # Step 5 — assemble the final report with rollout plan
-        report = await generate_report(context, affected_areas, scenarios, risks, llm)
+    risks = await analyze_risks(context, areas, scenarios, llm)
+    log.info("analyze_risks done: %d risks", len(risks.risks))
 
-        return report
+    plan = await plan_rollout(context, areas, scenarios, risks, llm)
+    elapsed = round(time.perf_counter() - started, 2)
+    log.info("plan_rollout done: strategy=%s, total %.2fs", plan.strategy, elapsed)
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
+    return ImpactReport(
+        feature_name=context.feature_name,
+        intent=context.intent,
+        components=context.components,
+        dependencies=context.dependencies,
+        affected_areas=areas.areas,
+        scenarios=scenarios,
+        risks=risks.risks,
+        overall_risk=highest_severity(risks.risks),
+        rollout_plan=plan,
+        model=model,
+        elapsed_seconds=elapsed,
+    )
